@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Git History Explorer — Interactive Commit Graph</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0f;color:#c9d1d9;font-family:'SF Mono',Monaco,Consolas,monospace;overflow:hidden}
+#canvas{display:block;width:100vw;height:100vh}
+#ui{position:fixed;top:12px;left:12px;z-index:10;display:flex;flex-direction:column;gap:8px}
+.mode-btn{background:rgba(13,110,85,.15);border:1px solid #0d6e55;color:#3fb950;padding:8px 14px;border-radius:6px;cursor:pointer;font:11px/1.4 monospace;transition:all .2s;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+.mode-btn:hover,.mode-btn.active{background:rgba(13,110,85,.35);border-color:#3fb950;box-shadow:0 0 12px rgba(63,185,80,.2)}
+#hud{position:fixed;top:12px;right:12px;background:rgba(13,17,23,.85);border:1px solid #30363d;border-radius:8px;padding:12px;font-size:11px;min-width:200px;z-index:10}
+#hud h3{color:#58a6ff;font-size:12px;margin-bottom:8px;border-bottom:1px solid #21262d;padding-bottom:6px}
+.hud-row{display:flex;justify-content:space-between;margin:4px 0}
+.hud-label{color:#8b949e}
+.hud-val{color:#c9d1d9}
+#detail-panel{position:fixed;bottom:12px;right:12px;background:rgba(13,17,23,.92);border:1px solid #30363d;border-radius:8px;padding:16px;font-size:11px;width:340px;max-height:45vh;overflow-y:auto;z-index:10;display:none}
+#detail-panel h4{color:#58a6ff;margin-bottom:8px}
+#detail-panel .hash{color:#8b949e;font-size:10px;word-break:break-all}
+#detail-panel .msg{color:#f0f6fc;margin:6px 0;font-style:italic}
+#detail-panel .meta{color:#8b949e;margin:4px 0}
+#scrub-container{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);width:60%;max-width:600px;z-index:10;display:none}
+#scrub-label{color:#8b949e;font-size:10px;text-align:center;margin-bottom:4px}
+#scrub-track{width:100%;height:6px;background:#21262d;border-radius:3px;cursor:pointer;position:relative}
+#scrub-fill{height:100%;background:linear-gradient(90deg,#0d6e55,#3fb950);border-radius:3px;width:0%}
+#scrub-handle{position:absolute;top:-7px;width:20px;height:20px;background:#3fb950;border-radius:50%;cursor:grab;transform:translateX(-50%);box-shadow:0 0 8px rgba(63,185,80,.4)}
+#branch-select{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:10;display:none;background:rgba(13,17,23,.85);border:1px solid #30363d;border-radius:8px;padding:12px;display:none}
+.branch-opt{padding:6px 12px;margin:4px 4px;display:inline-block;border-radius:4px;cursor:pointer;font-size:11px;transition:all .2s}
+.branch-opt.sel{background:rgba(13,110,85,.35);border:1px solid #3fb950}
+.branch-opt{border:1px solid #30363d}
+#event-log{position:fixed;bottom:16px;left:12px;font-size:10px;color:#8b949e;z-index:10;max-width:300px}
+.log-entry{margin:2px 0;opacity:.7}
+.log-entry span{color:#3fb950}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="ui">
+<button class="mode-btn active" data-mode="graph">Graph Explorer</button>
+<button class="mode-btn" data-mode="timeline">Timeline</button>
+<button class="mode-btn" data-mode="compare">Branch Compare</button>
+<button class="mode-btn" data-mode="detail">Commit Detail</button>
+</div>
+<div id="hud"><h3>Git History Explorer</h3>
+<div class="hud-row"><span class="hud-label">Commits</span><span class="hud-val" id="hud-commits">0</span></div>
+<div class="hud-row"><span class="hud-label">Branches</span><span class="hud-val" id="hud-branches">0</span></div>
+<div class="hud-row"><span class="hud-label">Mode</span><span class="hud-val" id="hud-mode">Graph</span></div>
+<div class="hud-row"><span class="hud-label">Selected</span><span class="hud-val" id="hud-selected">None</span></div>
+</div>
+<div id="detail-panel"><h4>Commit Details</h4><div class="hash" id="d-hash"></div><div class="msg" id="d-msg"></div><div class="meta" id="d-meta"></div></div>
+<div id="scrub-container"><div id="scrub-label">Timeline Scrubber</div><div id="scrub-track"><div id="scrub-fill"></div><div id="scrub-handle"></div></div></div>
+<div id="branch-select"></div>
+<div id="event-log"></div>
+<script>
+(function(){
+'use strict';
+var PI=Math.PI,cos=sin=Math.cos,abs=Math.abs;
+var W,H,cx,cy;
+var canvas=document.getElementById('canvas');
+var ctx=canvas.getContext('2d');
+var modes=['graph','timeline','compare','detail'];
+var currentMode='graph';
+var modeIdx=0;
+var branches=['main','feature/auth','feature/ui','hotfix/login','release/v1.0','dev','staging','feature/api'];
+var branchColors={'main':'#3fb950','feature/auth':'#58a6ff','feature/ui':'f0883e','hotfix/login':'#a371f7','release/v1.0':'#79c0ff','dev':'#d29922','staging':'#f778ba','feature/api':'#7ee787'};
+var branchColorsDisp={};
+for(var k in branchColors){branchColorsDisp[k]=branchColors[k]}
+var seed=42;
+function prng(){seed=(seed*1664525+1013904223)>>>0;return(seed>>>0)/4294967296}
+function prngRange(a,b){return a+prng()*(b-a)}
+var commitNames=['feat: add user auth','fix: login redirect','docs: update README','refactor: cleanup','feat: add dashboard','fix: memory leak','feat: dark mode','chore: bump deps','feat: API v2','fix: cache bug','feat: notifications','perf: optimize','fix: race cond','feat: search','refactor: config','feat: analytics','fix: CORS','feat: tests','feat: deploy','fix: timeout'];
+var authors=['turbocon','alice_dev','bob_ops','carol_ai','dave_sec','eve_net','frank_db','grace_qa'];
+var commitNodes=[];
+var edges=[];
+var particles=[];
+var selectedNode=null;
+var hoverNode=null;
+var mouseX=0,mouseY=0;
+var time=0;
+var scrubPos=0;
+var compareBranchA='main',compareBranchB='feature/auth';
+var dragNode=null;
+var dragOffX=0,dragOffY=0;
+function genData(){
+commitNodes=[];
+edges=[];
+var numCommits=120;
+var branchPoints={};
+branches.forEach(function(b){branchPoints[b]=[]});
+var mainCommits=40;
+var otherBranches=branches.slice(1);
+var commitsPerBranch=Math.floor((numCommits-mainCommits)/otherBranches.length);
+for(var i=0;i<otherBranches.length;i++){
+var b=otherBranches[i];
+var count=commitsPerBranch+Math.floor(prng()*10);
+for(var j=0;j<count&&commitNodes.length<numCommits;j++){
+createNode(b,i*count+j);}
+branchPoints[b]||(branchPoints[b]=[]);}
+for(var i=0;i<mainCommits;i++){createNode('main',i*1000+i);}
+branchPoints.main=commitNodes.filter(function(n){return n.branch==='main'}).map(function(n){return n});
+var mergeCount=15;
+var branchNodes=commitNodes.filter(function(n){return n.branch!=='main'});
+for(var i=0;i<mergeCount;i++){
+var bn=branchNodes[Math.floor(prng()*branchNodes.length)];
+if(bn){
+var parentNode=commitNodes[Math.floor(prng()*commitNodes.length)];
+if(parentNode&&parentNode.id!==bn.id&&parentNode.time<bn.time){
+edges.push({from:parentNode.id,to:bn.id,type:'merge'});
+bn.branch='main';
+bn.merged=true;
+addLog('Merge: <span>'+bn.msg+'</span> onto main');
+}}}
+edges.forEach(function(e){
+var from=commitNodes.find(function(n){return n.id===e.from});
+var to=commitNodes.find(function(n){return n.id===e.to});
+if(from&&to){e.fromNode=from;e.toNode=to}});
+commitNodes.sort(function(a,b){return a.time-b.time});
+for(var i=0;i<commitNodes.length;i++){commitNodes[i]._index=i;}
+var totalB=set(commitNodes.map(function(n){return n.branch})).size;
+document.getElementById('hud-commits').textContent=commitNodes.length;
+document.getElementById('hud-branches').textContent=totalB;
+for(var i=0;i<30;i++){particles.push(makeParticle())}
+}
+function createNode(branch,idx){
+var c=branchColorsDisp[branch]||'#8b949e';
+commitNodes.push({
+id:idx,
+msg:commitNames[idx%commitNames.length]+(idx>30?' #'+idx:''),
+author:authors[Math.floor(prng()*authors.length)],
+branch:branch,
+color:c,
+time:idx*2,
+merged:false,
+x:0,y:0,vx:0,vy:0,r:4,
+hash:Math.floor(prng()*0xFFFFFFFF).toString(16).substr(0,8),
+parentBranch:branch,
+});
+}
+function setCommitPos(node){
+var t=node._index/commitNodes.length;
+if(currentMode==='graph'){
+var angle=prng()*PI*2;
+var radius=80+prng()*160;
+node.x=cx+cos(angle)*radius;
+node.y=cy+sin(angle)*radius;
+}else if(currentMode==='timeline'){
+node.x=40+t*500;
+node.y=100+branches.length*25+(branches.indexOf(node.branch||'main'))*30;
+}else if(currentMode==='compare'){
+if(node.branch===compareBranchA){
+node.x=cx-100;node.y=100+t*300;
+}else if(node.branch===compareBranchB){
+node.x=cx+100;node.y=100+t*300;
+}else{
+node.x=cx;node.y=100+t*300;
+}
+}else{
+node.x=cx;node.y=100+(node._index%20)*25;
+}
+}
+function makeParticle(){
+return{x:cx,y:cy,vx:prng()*2-1,vy:prng()*2-1,life:0,maxLife:200+prng()*300,branch:branches[Math.floor(prng()*branches.length)]}
+}
+function resize(){
+W=canvas.width=window.innerWidth;
+H=canvas.height=window.innerHeight;
+cx=W/2;cy=H/2;
+commitNodes.forEach(setCommitPos);
+}
+function drawGrid(){
+ctx.strokeStyle='#161b22';ctx.lineWidth=0.5;
+for(var x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+for(var y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+}
+function drawGraph(){
+edges.forEach(function(e){
+if(e.fromNode&&e.toNode){
+ctx.strokeStyle=e.type==='merge'?'rgba(63,185,80,0.3)':'rgba(139,148,158,0.15)';
+ctx.lineWidth=e.type==='merge'?1.5:0.8;
+ctx.setLineDash(e.type==='merge'?[4,4]:[]);
+ctx.beginPath();
+ctx.moveTo(e.fromNode.x,e.fromNode.y);
+ctx.lineTo(e.toNode.x,e.toNode.y);
+ctx.stroke();
+ctx.setLineDash([]);
+}});
+commitNodes.forEach(function(n){
+ctx.globalAlpha=0.7;
+ctx.fillStyle=n.color;
+ctx.beginPath();
+ctx.arc(n.x,n.y,n.r,0,PI*2);
+ctx.fill();
+if(n===hoverNode||n===selectedNode){
+ctx.globalAlpha=1;
+ctx.strokeStyle='#fff';ctx.lineWidth=2;
+ctx.beginPath();ctx.arc(n.x,n.y,n.r+4,0,PI*2);ctx.stroke();
+}});
+ctx.globalAlpha=1;
+}
+function drawTimeline(){
+ctx.fillStyle='#8b949e';ctx.font='10px monospace';
+branches.forEach(function(b,i){
+ctx.fillText(b,4,80+i*30);
+ctx.strokeStyle='#30363d';ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(60,75+i*30);ctx.lineTo(W-20,75+i*30);ctx.stroke();
+});
+var visible=commitNodes.slice(0,Math.floor(scrubPos*commitNodes.length));
+visible.forEach(function(n){
+var alpha=0.3+0.7*Math.min(1,n.time/commitNodes.length);
+ctx.globalAlpha=alpha;
+ctx.fillStyle=n.color;
+ctx.beginPath();
+ctx.arc(n.x,n.y,n.r+2,0,PI*2);
+ctx.fill();
+});
+ctx.globalAlpha=1;
+}
+function drawCompare(){
+ctx.strokeStyle='#21262d';ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,H);ctx.stroke();
+ctx.fillStyle='#8b949e';ctx.font='10px monospace';
+ctx.textAlign='center';
+ctx.fillText('── '+compareBranchA+' vs '+compareBranchB+' ──',cx,30);
+ctx.textAlign='left';
+var shared=commitNodes.filter(function(n){return n.branch==='main'&&n.merged});
+shared.forEach(function(n){
+ctx.fillStyle='#3fb950';
+ctx.beginPath();ctx.arc(cx,n.y,3,0,PI*2);ctx.fill();
+ctx.strokeStyle='rgba(63,185,80,0.5)';ctx.lineWidth=0.5;
+ctx.beginPath();ctx.moveTo(cx-100,n.y);ctx.lineTo(cx+100,n.y);ctx.stroke();
+});
+commitNodes.filter(function(n){return n.branch===compareBranchA&&!n.merged}).forEach(function(n){
+ctx.fillStyle='#58a6ff';ctx.beginPath();ctx.arc(n.x,n.y,5,0,PI*2);ctx.fill();
+ctx.fillStyle='#f0883e';ctx.beginPath();ctx.moveTo(n.x-6,n.y);ctx.lineTo(n.x+6,n.y);ctx.stroke();
+});
+commitNodes.filter(function(n){return n.branch===compareBranchB&&!n.merged}).forEach(function(n){
+ctx.fillStyle='#a371f7';ctx.beginPath();ctx.arc(n.x,n.y,5,0,PI*2);ctx.fill();
+});
+}
+function drawDetail(){
+commitNodes.forEach(function(n){
+ctx.fillStyle=n.color;
+ctx.globalAlpha=n===selectedNode?1:0.4;
+ctx.beginPath();ctx.arc(n.x,n.y,n.r,0,PI*2);ctx.fill();
+});
+ctx.globalAlpha=1;
+}
+function drawParticles(){
+particles.forEach(function(p){
+var bColor=branchColorsDisp[p.branch]||'#3fb950';
+ctx.globalAlpha=0.3*(1-p.life/p.maxLife);
+ctx.fillStyle=bColor;
+ctx.beginPath();ctx.arc(p.x,p.y,1,0,PI*2);ctx.fill();
+});
+ctx.globalAlpha=1;
+}
+function drawBranchLines(){
+branches.forEach(function(b,i){
+var col=branchColorsDisp[b]||'#8b949e';
+var nodes=commitNodes.filter(function(n){return n.branch===b});
+if(nodes.length<2)return;
+ctx.strokeStyle=col;ctx.globalAlpha=0.15;ctx.lineWidth=1;
+ctx.beginPath();
+nodes.forEach(function(n,idx){
+if(idx===0)ctx.moveTo(n.x,n.y);
+else ctx.lineTo(n.x,n.y);
+});
+ctx.stroke();
+});
+ctx.globalAlpha=1;
+}
+function update(){
+time++;
+particles.forEach(function(p){
+p.x+=p.vx;p.y+=p.vy;p.life++;
+if(p.life>=p.maxLife||p.x<0||p.x>W||p.y<0||p.y>H){
+Object.assign(p,makeParticle());
+}
+});
+commitNodes.forEach(function(n){
+if(n===dragNode)return;
+if(currentMode==='graph'){
+var fx=0,fy=0;
+edges.forEach(function(e){
+if(e.fromNode&&e.toNode){
+if(e.fromNode===n){fx+=(e.toNode.x-n.x)*0.001;fy+=(e.toNode.y-n.y)*0.001}
+if(e.toNode===n){fx+=(e.fromNode.x-n.x)*0.001;fy+=(e.fromNode.y-n.y)*0.001}
+}
+});
+n.x+=fx*0.5;n.y+=fy*0.5;
+var cx2=cos(time*0.001)*20,cy2=sin(time*0.001)*20;
+n.x+=cx2*0.02;n.y+=cy2*0.02;
+}
+});
+}
+function render(){
+ctx.fillStyle='#0a0a0f';ctx.fillRect(0,0,W,H);
+drawGrid();
+drawParticles();
+if(currentMode==='graph'){
+drawBranchLines();
+drawGraph();
+}else if(currentMode==='timeline'){
+drawTimeline();
+}else if(currentMode==='compare'){
+drawCompare();
+}else if(currentMode==='detail'){
+drawDetail();
+}
+}
+function loop(){
+resize();
+update();
+render();
+requestAnimationFrame(loop);
+}
+function setMode(m){
+currentMode=m;
+modeIdx=modes.indexOf(m);
+document.getElementById('hud-mode').textContent=m.charAt(0).toUpperCase()+m.slice(1);
+document.getElementById('scrub-container').style.display=m==='timeline'?'block':'none';
+document.querySelectorAll('.mode-btn').forEach(function(b){
+b.classList.toggle('active',b.dataset.mode===m);
+});
+commitNodes.forEach(setCommitPos);
+}
+document.querySelectorAll('.mode-btn').forEach(function(b){
+b.addEventListener('click',function(){setMode(b.dataset.mode)});
+b.addEventListener('touchend',function(e){e.preventDefault();setMode(b.dataset.mode)});
+});
+window.addEventListener('resize',function(){
+W=canvas.width=window.innerWidth;
+H=canvas.height=window.innerHeight;
+cx=W/2;cy=H/2;
+commitNodes.forEach(setCommitPos);
+});
+canvas.addEventListener('mousemove',function(e){
+mouseX=e.clientX;mouseY=e.clientY;
+hoverNode=null;
+commitNodes.forEach(function(n){
+if(abs(mouseX-n.x)<10&&abs(mouseY-n.y)<10){hoverNode=n;}
+});
+});
+canvas.addEventListener('click',function(e){
+mouseX=e.clientX;mouseY=e.clientY;
+var clicked=null;
+commitNodes.forEach(function(n){
+if(abs(mouseX-n.x)<12&&abs(mouseY-n.y)<12){clicked=n}
+});
+if(clicked){
+selectedNode=clicked;
+var dp=document.getElementById('detail-panel');
+dp.style.display='block';
+document.getElementById('d-hash').textContent='commit '+clicked.hash+' (parent: '+branches.indexOf(clicked.parentBranch)+')'
+document.getElementById('d-msg').textContent=clicked.msg;
+document.getElementById('d-meta').textContent='by '+clicked.author+' | branch: '+clicked.branch+(clicked.merged?' [MERGED]':'');
+document.getElementById('hud-selected').textContent=clicked.msg.substring(0,15);
+}
+});
+canvas.addEventListener('mousedown',function(e){
+mouseX=e.clientX;mouseY=e.clientY;
+commitNodes.forEach(function(n){
+if(abs(mouseX-n.x)<12&&abs(mouseY-n.y)<12){
+dragNode=n;dragOffX=mouseX-n.x;dragOffY=mouseY-n.y;
+}
+});
+});
+canvas.addEventListener('mouseup',function(){dragNode=null});
+canvas.addEventListener('mouseleave',function(){dragNode=null});
+canvas.addEventListener('touchmove',function(e){
+e.preventDefault();
+var t=e.touches[0];
+mouseX=t.clientX;mouseY=t.clientY;
+if(dragNode){dragNode.x=mouseX-dragOffX;dragNode.y=mouseY-dragOffY}
+},{passive:false});
+canvas.addEventListener('touchstart',function(e){
+var t=e.touches[0];mouseX=t.clientX;mouseY=t.clientY;
+commitNodes.forEach(function(n){
+if(abs(mouseX-n.x)<16&&abs(mouseY-n.y)<16){
+dragNode=n;dragOffX=mouseX-n.x;dragOffY=mouseY-n.y;
+}});
+});
+var scrubEl=document.getElementById('scrub-track');
+var scrubFillEl=document.getElementById('scrub-fill');
+var scrubHandleEl=document.getElementById('scrub-handle');
+var scrubbing=false;
+scrubEl.addEventListener('mousedown',function(e){scrubbing=true;updateScrub(e)});
+scrubEl.addEventListener('touchstart',function(e){scrubbing=true;updateScrub(e.touches[0])},{passive:true});
+document.addEventListener('mousemove',function(e){if(scrubbing)updateScrub(e)});
+document.addEventListener('touchmove',function(e){if(scrubbing)updateScrub(e.touches[0])},{passive:true});
+document.addEventListener('mouseup',function(){scrubbing=false});
+document.addEventListener('touchend',function(){scrubbing=false});
+function updateScrub(e){
+var rect=scrubEl.getBoundingClientRect();
+scrubPos=Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+scrubFillEl.style.width=(scrubPos*100)+'%';
+scrubHandleEl.style.left=(scrubPos*100)+'%';
+}
+var logEl=document.getElementById('event-log');
+var logCount=0;
+function addLog(html){
+var entry=document.createElement('div');
+entry.className='log-entry';
+entry.innerHTML='['+new Date().toISOString().substr(11,8)+'] '+html;
+logEl.insertBefore(entry,logEl.firstChild);
+logCount++;
+if(logCount>20)logEl.removeChild(logEl.lastChild);
+}
+addLog('Git History Explorer loaded');
+addLog('Generating <span>'+commitNodes.length+' commits</span>...');
+addLog('Branches: <span>'+branches.join(', ')+'</span>');
+seed=42;
+genData();
+resize();
+loop();
+})();
+</script>
+</body>
+</html>
